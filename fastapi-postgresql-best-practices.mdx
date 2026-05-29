@@ -1,0 +1,308 @@
+# FastAPI와 PostgreSQL 연결 베스트 프랙티스
+
+## 개요
+
+FastAPI는 비동기 처리를 핵심으로 하는 프레임워크이기 때문에 PostgreSQL과 연결할 때도 **비동기 드라이버**, **올바른 커넥션 풀 설정**, **요청 단위 세션 관리**가 핵심이다. 이 문서는 SQLAlchemy 2.0+ async 엔진과 `asyncpg` 드라이버를 기준으로 한 운영 환경 베스트 프랙티스를 정리한다.
+
+## 핵심 결론 (요약)
+
+- 데이터베이스 URL은 반드시 `postgresql+asyncpg://` 스킴을 사용한다.
+- SQLAlchemy 2.0 `create_async_engine`을 사용하고 `pool_size`, `max_overflow`, `pool_recycle`, `pool_pre_ping`을 명시적으로 설정한다.
+- 세션은 요청 단위로 `Depends`를 통해 주입하고, 세션 팩토리에 `expire_on_commit=False`를 지정한다.
+- 엔진은 FastAPI의 `lifespan` 이벤트에서 생성/종료한다.
+- 관계 로딩은 `selectinload` / `joinedload`로 명시적으로 지정하여 lazy loading을 피한다.
+
+## 1. 비동기 드라이버 선택: `asyncpg`
+
+비동기 PostgreSQL 연동에서 가장 보편적인 선택은 `asyncpg` 드라이버이며, SQLAlchemy 2.0의 async 엔진과 자연스럽게 통합된다.
+
+> [OneUptime - How to Use Async Database Connections in FastAPI](https://oneuptime.com/blog/post/2026-02-02-fastapi-async-database/view)에 "SQLAlchemy 2.0 introduced a proper async engine that works with asyncpg (a fast async PostgreSQL driver), giving you non-blocking database access that plays nicely with FastAPI's async request handling"라고 명시되어 있음
+
+URL 스킴을 잘못 지정하면 이벤트 루프가 차단되는 가장 흔한 함정이 발생한다.
+
+> [OneUptime - How to Use Async Database Connections in FastAPI](https://oneuptime.com/blog/post/2026-02-02-fastapi-async-database/view)에 "A common mistake is using postgresql:// instead of postgresql+asyncpg://. It will not error immediately, but it will block your event loop under load"라고 명시되어 있음
+
+```python
+# 올바른 URL 스킴
+DATABASE_URL = "postgresql+asyncpg://user:password@host:5432/dbname"
+```
+
+> 위 URL 형식은 [OneUptime](https://oneuptime.com/blog/post/2026-02-02-fastapi-async-database/view)에서 명시한 `postgresql+asyncpg://user:password@host:port/dbname` 형식을 따른 것
+
+## 2. 엔진 및 커넥션 풀 설정
+
+운영 환경에서 커넥션 풀 설정 실패는 곧 장애로 직결된다.
+
+> [Pratik Pathak - Latest FastAPI and Async Python Production Practices](https://pratikpathak.com/fastapi-async-production-practices/)에 "misconfiguring your database connection pool" represents "one of the easiest ways to kill a production FastAPI application"이라고 명시되어 있음
+
+### 권장 풀 파라미터
+
+| 파라미터 | 의미 | 권장값 예시 |
+|---|---|---|
+| `pool_size` | 풀에 유지하는 영속 커넥션 수 | 20 |
+| `max_overflow` | 피크 시 추가로 허용할 커넥션 수 | 10 |
+| `pool_timeout` | 커넥션 대기 최대 시간(초) | 30 |
+| `pool_recycle` | 커넥션 재활용 주기(초) | 1800 |
+| `pool_pre_ping` | 사용 전 커넥션 헬스체크 | True |
+
+> 각 파라미터 설명은 [OneUptime](https://oneuptime.com/blog/post/2026-02-02-fastapi-async-database/view)의 "pool_size: Number of connections to keep open", "max_overflow: Extra connections allowed during peak load", "pool_timeout: Seconds to wait for available connection", "pool_recycle: Recycle connections after 30 minutes" 정의에서 정리
+
+```python
+from sqlalchemy.ext.asyncio import create_async_engine
+
+engine = create_async_engine(
+    DATABASE_URL,
+    pool_size=20,          # 유지할 영속 커넥션 수
+    max_overflow=10,       # 트래픽 폭증 시 추가 허용 커넥션
+    pool_recycle=1800,     # 30분마다 커넥션 재활용 (stale 방지)
+    pool_pre_ping=True,    # 쿼리 전 커넥션 헬스 체크
+)
+```
+
+> 위 코드는 [Pratik Pathak - Latest FastAPI and Async Python Production Practices](https://pratikpathak.com/fastapi-async-production-practices/)의 엔진 생성 예시를 그대로 사용
+
+### 풀 사이즈 계산 가이드
+
+> [OneUptime](https://oneuptime.com/blog/post/2026-02-02-fastapi-async-database/view)에 "pool_size = min(concurrent_requests ÷ 2, available_connections ÷ 2), with minimum 5 connections and reserve 20% of total database connections for administration"이라고 명시되어 있음
+
+### 풀 종류 선택
+
+- **QueuePool (기본)**: 운영 환경 표준. 고정 크기 풀로 동작하며 풀이 가득 차면 대기한다.
+- **NullPool**: 풀링 비활성화. 매 요청마다 새 커넥션 생성. PgBouncer 같은 외부 풀러를 사용할 때 적합.
+- **StaticPool**: 단일 커넥션 유지. 테스트 환경에서만 사용.
+
+> [Asif Muhammad - Database Connection Pooling in FastAPI with SQLAlchemy](https://asifmuhammad.com/articles/database-pooling-fastapi)에 "For production, QueuePool is the most suitable and efficient"라고 명시되어 있음
+
+## 3. 세션 관리: `expire_on_commit=False` + Dependency Injection
+
+비동기 세션에서는 commit 직후 객체 속성 접근 시 자동 refresh가 일어나지 않도록 `expire_on_commit=False`를 반드시 지정해야 한다.
+
+> [DEV - Building a Production-Grade Async Backend with FastAPI](https://dev.to/rosewabere/building-a-production-grade-async-backend-with-fastapi-sqlalchemy-postgresql-and-alembic-2ca4)에 "expire_on_commit=False keeps object data accessible after commit"이라고 명시되어 있음
+
+```python
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+AsyncSessionLocal = async_sessionmaker(
+    bind=engine,
+    class_=AsyncSession,
+    expire_on_commit=False,  # commit 후에도 속성 접근 가능하도록
+)
+```
+
+> 위 패턴은 [DEV Community 글](https://dev.to/rosewabere/building-a-production-grade-async-backend-with-fastapi-sqlalchemy-postgresql-and-alembic-2ca4)의 세션 팩토리 예시를 참고
+
+### 요청 단위 세션 주입
+
+세션은 반드시 요청 단위로 생성하고, 예외 시 롤백 처리한다.
+
+```python
+from typing import AsyncGenerator
+from sqlalchemy.ext.asyncio import AsyncSession
+
+async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
+    async with AsyncSessionLocal() as session:
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise
+```
+
+> 위 의존성 패턴은 [OneUptime](https://oneuptime.com/blog/post/2026-02-02-fastapi-async-database/view)에 제시된 "Sessions are injected per-request using FastAPI dependencies" 예시를 따른 것
+
+FastAPI 공식 문서도 동일한 원칙을 제시한다.
+
+> [FastAPI 공식 문서 - SQL (Relational) Databases](https://fastapi.tiangolo.com/tutorial/sql-databases/)에 "A Session is what stores the objects in memory and keeps track of any changes needed in the data, then it uses the engine to communicate with the database"라고 명시되어 있음 (요청당 단일 세션을 사용해야 함을 강조)
+
+## 4. 엔진 생명주기는 `lifespan`으로 관리
+
+FastAPI의 `lifespan` 컨텍스트 매니저로 앱 시작 시 엔진을 초기화하고 종료 시 정리한다.
+
+```python
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # 시작: 풀 생성, 헬스체크 등
+    await init_db()
+    yield
+    # 종료: 엔진/풀 정리
+    await engine.dispose()
+
+app = FastAPI(lifespan=lifespan)
+```
+
+> 위 lifespan 패턴은 [Neon - Building an Async Product Management API](https://neon.com/guides/fastapi-async)에 "The application lifecycle is managed via the @asynccontextmanager decorator"로 명시된 예시 구조를 따른 것
+
+## 5. 흔한 함정과 회피 방법
+
+### 동기 호출로 이벤트 루프 차단
+
+> [OneUptime](https://oneuptime.com/blog/post/2026-02-02-fastapi-async-database/view)에 "If your database access is synchronous, you are blocking the event loop and throwing away the concurrency advantage that made you choose FastAPI in the first place"라고 명시되어 있음
+
+→ 동기 엔진(`create_engine`)을 async 엔드포인트에서 사용하지 않는다. 반드시 `create_async_engine` + `AsyncSession`을 쓴다.
+
+### Lazy Loading으로 인한 N+1
+
+비동기 세션에서는 lazy loading 시 `MissingGreenlet` 예외가 발생한다. 관계는 명시적으로 eager loading 해야 한다.
+
+> [OneUptime](https://oneuptime.com/blog/post/2026-02-02-fastapi-async-database/view)에 "Lazy loading fails with async sessions — use selectinload() or joinedload() instead"라고 명시되어 있음
+
+```python
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+
+stmt = select(User).options(selectinload(User.posts))
+result = await session.execute(stmt)
+users = result.scalars().all()
+```
+
+> 위 selectinload 권장은 [OneUptime](https://oneuptime.com/blog/post/2026-02-02-fastapi-async-database/view)에 "Use the selectinload strategy for eager loading relationships to avoid the N+1 query problem while staying fully async"로 명시되어 있음
+
+### 세션 공유로 인한 경쟁 조건
+
+> [OneUptime](https://oneuptime.com/blog/post/2026-02-02-fastapi-async-database/view)에 "Shared sessions cause race conditions — create new session per request"라고 명시되어 있음
+
+→ 전역 세션을 두지 말고 반드시 요청마다 새로 생성한다.
+
+### 커밋 누락
+
+> [OneUptime](https://oneuptime.com/blog/post/2026-02-02-fastapi-async-database/view)에 "Changes require explicit commits — async doesn't auto-save like sync SQLAlchemy"라고 명시되어 있음
+
+## 6. asyncpg 풀을 직접 사용하는 패턴
+
+SQLAlchemy 없이 `asyncpg` 풀을 직접 쓸 경우, `min_size`/`max_size`를 명시하고 `lifespan`에서 초기화/종료한다.
+
+```python
+import asyncpg
+
+conn_pool = await asyncpg.create_pool(
+    dsn=os.getenv("DATABASE_URL"),
+    min_size=1,
+    max_size=10,
+)
+```
+
+> 위 코드는 [Neon - Building an Async Product Management API](https://neon.com/guides/fastapi-async)의 풀 초기화 예시를 그대로 사용
+
+연결 획득은 컨텍스트 매니저로만 한다.
+
+> [Neon](https://neon.com/guides/fastapi-async)에 "Always use async with db_pool.acquire() to ensure connections return to the pool automatically"라고 명시되어 있음
+
+또한 asyncpg 풀의 `max_inactive_connection_lifetime` 기본값(300초)을 데이터베이스 측 idle timeout 정책에 맞춰 조정하는 것이 권장된다.
+
+> [FastAPI Discussion #9097](https://github.com/fastapi/fastapi/discussions/9097)에서 "Consider setting asyncpg pool object parameter max_inactive_connection_lifetime accordingly, as the default value is 300 seconds"가 논의됨
+
+## 7. Alembic으로 마이그레이션
+
+운영에서는 앱 시작 시 `create_all`을 호출하지 않고 Alembic으로 스키마를 관리한다.
+
+> [FastAPI 공식 문서](https://fastapi.tiangolo.com/tutorial/sql-databases/)에 "For production you would probably use a migration script that runs before you start your app... you can use Alembic directly"라고 명시되어 있음
+
+`env.py`에 모든 모델을 임포트해야 자동 감지가 동작한다.
+
+> [DEV Community](https://dev.to/rosewabere/building-a-production-grade-async-backend-with-fastapi-sqlalchemy-postgresql-and-alembic-2ca4)에 "Alembic must import all your models"라고 명시되어 있음
+
+```python
+# alembic/env.py
+from app.db.base import Base
+from app.db.models import user, post  # 모든 모델 명시적 임포트
+
+target_metadata = Base.metadata
+```
+
+> 위 env.py 패턴은 [DEV Community 글](https://dev.to/rosewabere/building-a-production-grade-async-backend-with-fastapi-sqlalchemy-postgresql-and-alembic-2ca4)의 Alembic 설정 예시
+
+## 8. 추천 프로젝트 구조
+
+> 아래 구조는 [Neon - Building an Async Product Management API](https://neon.com/guides/fastapi-async)에서 제시한 디렉토리 레이아웃 기반
+
+```
+project_root/
+├── src/
+│   ├── database/
+│   │   └── postgres.py       # 엔진, 세션 팩토리, get_db_session
+│   ├── models/                # SQLAlchemy 모델
+│   ├── schemas/               # Pydantic 스키마
+│   ├── routes/                # APIRouter 정의
+│   └── main.py                # FastAPI 앱 + lifespan
+├── alembic/
+├── .env
+└── pyproject.toml
+```
+
+## 9. 전체 코드 예시 (최소 운영 템플릿)
+
+```python
+# src/database/postgres.py
+import os
+from contextlib import asynccontextmanager
+from typing import AsyncGenerator
+
+from sqlalchemy.ext.asyncio import (
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+
+DATABASE_URL = os.environ["DATABASE_URL"]  # postgresql+asyncpg://...
+
+engine = create_async_engine(
+    DATABASE_URL,
+    pool_size=20,
+    max_overflow=10,
+    pool_recycle=1800,
+    pool_pre_ping=True,
+)
+
+AsyncSessionLocal = async_sessionmaker(
+    bind=engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+)
+
+async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
+    async with AsyncSessionLocal() as session:
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise
+```
+
+```python
+# src/main.py
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Depends
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.database.postgres import engine, get_db_session
+from src.models import User
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield
+    await engine.dispose()  # 풀 정리
+
+app = FastAPI(lifespan=lifespan)
+
+@app.get("/users")
+async def list_users(db: AsyncSession = Depends(get_db_session)):
+    result = await db.execute(select(User))
+    return result.scalars().all()
+```
+
+> 위 통합 코드는 [DEV Community](https://dev.to/rosewabere/building-a-production-grade-async-backend-with-fastapi-sqlalchemy-postgresql-and-alembic-2ca4)와 [Pratik Pathak](https://pratikpathak.com/fastapi-async-production-practices/)의 패턴을 조합한 것
+
+## 정리: 운영 체크리스트
+
+- [ ] `postgresql+asyncpg://` 스킴 사용
+- [ ] `create_async_engine` + 명시적 풀 설정 (`pool_size`, `max_overflow`, `pool_recycle`, `pool_pre_ping`)
+- [ ] `async_sessionmaker(expire_on_commit=False)` 적용
+- [ ] 요청 단위 `Depends(get_db_session)` 주입, 예외 시 rollback
+- [ ] `lifespan`에서 `engine.dispose()`로 풀 정리
+- [ ] 관계 로딩은 `selectinload`/`joinedload`로 명시
+- [ ] 스키마 변경은 Alembic으로 관리, 모든 모델을 `env.py`에 임포트
+- [ ] APM/로그로 풀 사용량 모니터링 ([Asif Muhammad](https://asifmuhammad.com/articles/database-pooling-fastapi)에 "Monitor usage via logs or APM tools like New Relic, Datadog, etc."로 명시됨)
